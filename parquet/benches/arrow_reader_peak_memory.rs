@@ -12,17 +12,25 @@ use std::alloc::Layout;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
+use arrow::array::{ArrayRef, RecordBatch, StringViewArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use bytes::{Buf, Bytes};
 use criterion::measurement::{Measurement, ValueFormatter};
 use criterion::{BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main};
+use parquet::arrow::ArrowWriter;
 use parquet::arrow::array_reader::make_byte_array_reader;
 use parquet::arrow::array_reader::{
     ArrayReader, ListArrayReader, PrimitiveArrayReader, make_fixed_len_byte_array_reader,
 };
-use parquet::arrow::arrow_reader::DEFAULT_BATCH_SIZE;
-use parquet::basic::Encoding;
+use parquet::arrow::arrow_reader::{
+    DEFAULT_BATCH_SIZE, ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy,
+    RowSelector,
+};
+use parquet::basic::{Compression, Encoding};
 use parquet::column::page::PageIterator;
 use parquet::data_type::{ByteArrayType, DoubleType, FixedLenByteArrayType, Int32Type};
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{ChunkReader, Length};
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnDescPtr, SchemaDescriptor};
 use parquet::util::{DataPageBuilder, DataPageBuilderImpl, InMemoryPageIterator};
@@ -494,7 +502,135 @@ fn string_list_wrapper(
     ))
 }
 
+const SPARSE_UTF8_VIEW_ROWS: usize = 4_000_000;
+const SPARSE_UTF8_VIEW_RG_ROWS: usize = 1_000_000;
+const SPARSE_UTF8_VIEW_LEN: usize = 60;
+
+#[derive(Clone)]
+struct PageAllocatingReader(Bytes);
+
+impl Length for PageAllocatingReader {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+
+impl ChunkReader for PageAllocatingReader {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let start = start as usize;
+        Ok(self.0.slice(start..).reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let start = start as usize;
+        Ok(Bytes::copy_from_slice(&self.0[start..start + length]))
+    }
+}
+
+fn sparse_utf8_view_parquet() -> &'static Bytes {
+    static DATA: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_max_row_group_row_count(Some(SPARSE_UTF8_VIEW_RG_ROWS))
+            .build();
+
+        let mut out = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut out, schema.clone(), Some(props)).unwrap();
+        let chunk_rows = 100_000;
+        let pad = "x".repeat(SPARSE_UTF8_VIEW_LEN - 13);
+        for chunk_idx in 0..(SPARSE_UTF8_VIEW_ROWS / chunk_rows) {
+            let base = chunk_idx * chunk_rows;
+            let arr = StringViewArray::from_iter_values(
+                (0..chunk_rows).map(|i| format!("row_{:08}_{pad}", base + i)),
+            );
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(arr) as ArrayRef]).unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.close().unwrap();
+        Bytes::from(out)
+    })
+}
+
+fn periodic_selection(total_rows: usize, select: usize, stride: usize) -> RowSelection {
+    let mut selectors = Vec::new();
+    let mut pos = 0;
+    while pos < total_rows {
+        let take = select.min(total_rows - pos);
+        selectors.push(RowSelector::select(take));
+        pos += take;
+        if pos < total_rows {
+            let skip = (stride - select).min(total_rows - pos);
+            selectors.push(RowSelector::skip(skip));
+            pos += skip;
+        }
+    }
+    RowSelection::from(selectors)
+}
+
+fn bench_utf8_view_sparse_memory<M: Measurement>(c: &mut Criterion<M>, measurement_name: &str) {
+    let data = sparse_utf8_view_parquet().clone();
+    let cases: [(&str, Option<RowSelection>); 4] = [
+        ("all", None),
+        (
+            "1_of_100",
+            Some(periodic_selection(SPARSE_UTF8_VIEW_ROWS, 1, 100)),
+        ),
+        (
+            "1_of_1000",
+            Some(periodic_selection(SPARSE_UTF8_VIEW_ROWS, 1, 1_000)),
+        ),
+        (
+            "50_of_20000",
+            Some(periodic_selection(SPARSE_UTF8_VIEW_ROWS, 50, 20_000)),
+        ),
+    ];
+
+    let mut group = c.benchmark_group(format!(
+        "arrow_array_reader/Utf8ViewSparse_{measurement_name}"
+    ));
+    for (name, selection) in &cases {
+        group.bench_function(*name, |b| {
+            b.iter_batched(
+                || {
+                    let mut builder = ParquetRecordBatchReaderBuilder::try_new(
+                        PageAllocatingReader(data.clone()),
+                    )
+                    .unwrap()
+                    .with_batch_size(BATCH_SIZE)
+                    .with_row_selection_policy(RowSelectionPolicy::Selectors);
+                    if let Some(sel) = selection {
+                        builder = builder.with_row_selection(sel.clone());
+                    }
+                    builder.build().unwrap()
+                },
+                |reader| {
+                    let mut rows = 0;
+                    for batch in reader {
+                        let batch = batch.unwrap();
+                        rows += batch.num_rows();
+                    }
+                    rows
+                },
+                criterion::BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn add_benches<M: Measurement>(c: &mut Criterion<M>, measurement_name: &str) {
+    bench_utf8_view_sparse_memory(c, measurement_name);
+
     let (_schema, int32_desc) = build_int32_list_schema();
     let (_schema, double_desc) = build_double_list_schema();
     let (_schema, fixed32_desc) = build_fixed32_list_schema();

@@ -367,6 +367,11 @@ name = "arrow_writer_peak_memory"
 required-features = ["arrow"]
 harness = false
 
+[[bench]]
+name = "arrow_reader_byte_view_sparse"
+required-features = ["arrow"]
+harness = false
+
 [lib]
 bench = false
 
